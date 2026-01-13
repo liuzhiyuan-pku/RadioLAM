@@ -6,7 +6,7 @@
     <img src="https://img.shields.io/badge/arXiv-2503.12004-b31b1b.svg?style=flat" /></a>
 </p>
 
-This is the official implementation of "RadioLAM: A Large AI Model for Fine-Grained 3D Radio Map Estimation".
+This is the official implementation of "A Fine-Grained 3D Radio Map Construction Paradigm with Ultra-Low Sampling Rates by Large Generative Models".
 
 <img src="img/overview.svg" alt="SVG Image">
 
