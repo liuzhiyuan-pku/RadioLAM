@@ -1,4 +1,4 @@
-# RadioLAM: A Large AI Model for Fine-Grained 3D Radio Map Estimation
+# A Fine-Grained 3D Radio Map Construction Paradigm with Ultra-Low Sampling Rates by Large Generative Models
 
 <p align="left">
 
