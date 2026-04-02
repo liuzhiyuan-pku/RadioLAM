@@ -2,6 +2,9 @@
 
 <p align="left">
 
+<a href="https://ieeexplore.ieee.org/document/11066175" alt="IEEE">
+    <img src="https://img.shields.io/badge/IEEE-JSAC-0d6efd.svg?style=flat" /></a>
+
 <a href="" alt="arXiv">
     <img src="https://img.shields.io/badge/arXiv-2503.12004-b31b1b.svg?style=flat" /></a>
 </p>
@@ -65,15 +68,16 @@ Run command ```accelerate launch --config_file acc_config/test.yaml muti_test.py
 
 If you find this repo useful, please cite:
 ```
-@misc{liu2025radiolamlargeaimodel,
-      title={RadioLAM: A Large AI Model for Fine-Grained 3D Radio Map Estimation}, 
-      author={Zhiyuan Liu and Qingyu Liu and Shuhang Zhang and Hongliang Zhang and Lingyang Song},
-      year={2025},
-      eprint={2509.11571},
-      archivePrefix={arXiv},
-      primaryClass={eess.SP},
-      url={https://arxiv.org/abs/2509.11571}, 
-}
+@ARTICLE{RadioLAM,
+  author={Liu, Zhiyuan and Liu, Qingyu and Zhang, Shuhang and Zhang, Hongliang and Song, Lingyang},
+  journal={IEEE Journal on Selected Areas in Communications}, 
+  title={A Fine-Grained {3D} Radio Map Construction Paradigm With Ultra-Low Sampling Rates by Large Generative Models}, 
+  year={2026},
+  volume={44},
+  number={},
+  pages={4397-4413},
+  keywords={Three-dimensional displays;Sensors;Voting;Solid modeling;Radio propagation;Artificial intelligence;Biological system modeling;Radio transmitters;Base stations;Training;Fine-grained radio map;3D radio map construction;large AI model;generative AI;mixture of experts},
+  doi={10.1109/JSAC.2026.3677149}}
 ```
 
 ## Acknowledgement
