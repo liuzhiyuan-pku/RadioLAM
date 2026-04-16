@@ -2,7 +2,7 @@
 
 <p align="left">
 
-<a href="https://ieeexplore.ieee.org/document/11066175" alt="IEEE">
+<a href="https://ieeexplore.ieee.org/document/11455177" alt="IEEE">
     <img src="https://img.shields.io/badge/IEEE-JSAC-0d6efd.svg?style=flat" /></a>
 
 <a href="" alt="arXiv">
