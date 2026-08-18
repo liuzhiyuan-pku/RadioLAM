@@ -317,11 +317,13 @@ class MoG_FT(nn.Module):
             RGen = UNet(n_steps, router_cfg['img_shape'], router_cfg['channels'], router_cfg['pe_dim'],
                router_cfg.get('with_attn', False), router_cfg.get('norm_type', 'ln'))
             RGen.load_state_dict(torch.load(path))
+            setattr(self, 'RGen_' + tag.replace('.', '_'), RGen)
             self.GEN_list.append(RGen)
 
         SGen = UNet(n_steps, shared_cfg['img_shape'], shared_cfg['channels'], shared_cfg['pe_dim'],
                     shared_cfg.get('with_attn', False), shared_cfg.get('norm_type', 'ln'))
         SGen.load_state_dict(torch.load(weight_path[0][1]))
+        self.SGen = SGen
 
         self.GEN_list.append(SGen)
         self.Tag_list.append(weight_path[0][0])
