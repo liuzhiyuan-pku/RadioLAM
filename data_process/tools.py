@@ -4,7 +4,7 @@ import math
 
 
 env_classes_num = 11
-Height_list = torch.tensor([15,200,2000])
+Height_list = torch.tensor([15,300,2000])
 
 def value_embedding(heightsteps, dim, max_period=3000):
     """
