@@ -1,103 +1,147 @@
+import argparse
 import os
+import random
 import time
 
-import cv2
-import einops
+import numpy as np
 import torch
 import torch.nn as nn
-import random
+from accelerate import Accelerator
+from lion_pytorch import Lion
+from tqdm import tqdm
 
-from configs import FT_CONFIG, UNet_cfg, EXP_UNet_cfg
+from configs import EXP_UNet_cfg, FT_CONFIG, UNet_cfg
 from data_process.dataset import get_dataloader
 from data_process.tools import get_context_device
 from ddim.ddpm import DDPM
-from model.UNet import MoG_FT
-from model.UDiT import U_DiT
-
-from accelerate import Accelerator
-
 from model.phy_model import get_phy_radiomap_mix
-
-from tqdm import *
-
-from lion_pytorch import Lion
+from model.UNet import MoG_FT
 
 
-def train(ddpm: DDPM,
-          net,
-          dataset_type,
-          scheduler_cfg,
+def seed_everything(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Jointly fine-tune RadioLAM MoE experts and router.")
+    parser.add_argument('--dataset-path', type=str, default=FT_CONFIG.get('dataset_path', ''))
+    parser.add_argument('--model-path', type=str, default=FT_CONFIG['model_path'])
+    parser.add_argument('--router-path', type=str, default=FT_CONFIG['router_path'])
+    parser.add_argument('--geo-type', type=str, default=FT_CONFIG['Geographic_type'])
+    parser.add_argument('--channel-num', type=str, default=FT_CONFIG['channel_num'])
+    parser.add_argument('--batch-size', type=int, default=FT_CONFIG['batch_size'])
+    parser.add_argument('--epochs', type=int, default=FT_CONFIG['n_epochs'])
+    parser.add_argument('--lr', type=float, default=FT_CONFIG['scheduler_cfg']['lr'])
+    parser.add_argument('--milestones', type=int, default=FT_CONFIG['scheduler_cfg']['milestones'])
+    parser.add_argument('--gamma', type=float, default=FT_CONFIG['scheduler_cfg']['gamma'])
+    parser.add_argument('--sparse-num', type=int, default=FT_CONFIG['sparse_num'])
+    parser.add_argument('--target-height', type=str, default=str(FT_CONFIG['target_height']))
+    parser.add_argument('--num-workers', type=int, default=None)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--no-fast', action='store_true',
+                        help='Enable full Hata + free-space physics projection (recommended near convergence).')
+    return parser.parse_args()
+
+
+def train(accelerator: Accelerator,
+          ddpm: DDPM,
+          net: nn.Module,
+          dataset_type: str,
+          scheduler_cfg: dict,
           target_height,
-          batch_size=512,
-          n_epochs=50,
+          geo_type: str,
+          channel_num: str,
+          batch_size: int = 4,
+          n_epochs: int = 1000,
           device='cuda',
-          ckpt_path='model.pth',
-          sparse_num=100):
-    print('batch size:', batch_size)
+          ckpt_path: str = 'work_dirs/checkpoints',
+          sparse_num: int = 50,
+          dataset_path: str = '',
+          num_workers=None,
+          fast: bool = True):
+    if accelerator.is_local_main_process:
+        print(f'batch_size={batch_size}, geo_type={geo_type}, sparse_num={sparse_num}, fast={fast}')
+        if ckpt_path:
+            os.makedirs(ckpt_path, exist_ok=True)
+
     n_steps = ddpm.n_steps
-    dataloader = get_dataloader(dataset_type,
-                                batch_size,
-                                'mix',
-                                sparse_num,
-                                channel_num=FT_CONFIG['channel_num'],
-                                Geographic_type=FT_CONFIG['Geographic_type'])
+    dataloader = get_dataloader(
+        dataset_type,
+        batch_size,
+        'mix',
+        sparse_num,
+        channel_num=channel_num,
+        Geographic_type=geo_type,
+        num_workers=num_workers,
+        dataset_path=dataset_path or None,
+    )
 
     loss_fn = nn.MSELoss()
-
-    # optimizer = torch.optim.Adam(net.parameters(), scheduler_cfg['lr'], weight_decay=0.01)
-    optimizer = Lion(net.parameters(),
-                     lr=scheduler_cfg['lr'],  # 初始学习率（通常比 Adam 小 3-10 倍）
-                     weight_decay=1e-2,  # 权重衰减（类似 AdamW）
-                     betas=(0.9, 0.99)  # 动量参数（论文推荐 (0.9, 0.99)）
-                     )
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=scheduler_cfg['milestones'],
-                                                gamma=scheduler_cfg['gamma'])
+    optimizer = Lion(
+        net.parameters(),
+        lr=scheduler_cfg['lr'],
+        weight_decay=1e-2,
+        betas=(0.9, 0.99),
+    )
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer,
+        step_size=scheduler_cfg['milestones'],
+        gamma=scheduler_cfg['gamma'],
+    )
 
     net, optimizer, dataloader, scheduler = accelerator.prepare(
         net, optimizer, dataloader, scheduler
     )
 
-    for n in range(len(net.GEN_list)):
-        net.GEN_list[n] = net.GEN_list[n].to(device)
-
     tic = time.time()
+    best_loss = float('inf')
 
-    best_loss = 100
     for e in range(n_epochs):
         net.train()
-        total_loss = 0
+        total_loss = 0.0
+        total_samples = 0
 
-        scheduler.step()
-        for param_group in optimizer.param_groups:
-            print("learning rate", param_group['lr'])
+        if accelerator.is_local_main_process:
+            lr_now = optimizer.param_groups[0]['lr']
+            print(f'Epoch {e + 1}/{n_epochs} | lr={lr_now:.3e}')
 
-        for pc, sample_map, building, terrain, frequencies, env, radiomap in tqdm(dataloader,
-                                                                              disable=not accelerator.is_local_main_process):
+        for pc, sample_map, building, terrain, frequencies, env, radiomap in tqdm(
+            dataloader, disable=not accelerator.is_local_main_process
+        ):
             current_batch_size = radiomap.shape[0]
-
-            building, terrain, radiomap = \
-                building.to(device), terrain.to(device), radiomap.to(device)
-
+            sample_map = sample_map.to(device)
+            building = building.to(device)
+            terrain = terrain.to(device)
+            radiomap = radiomap.to(device)
 
             if target_height == 'X':
                 height_num = random.randint(0, 2)
             else:
-                height_num = target_height
+                height_num = int(target_height)
 
-            # Change the value of fast to False when approaching convergence
-            phy_radiomap = get_phy_radiomap_mix(pc, sample_map.cpu(), building.cpu(), env, height_num, fast = True).to(device)
+            # Set --no-fast when approaching convergence to enable full Hata + free-space projection
+            phy_radiomap = get_phy_radiomap_mix(
+                pc, sample_map, building, env, height_num, fast=fast
+            ).to(device)
 
             x = radiomap[:, height_num:height_num + 1]
-
-            t = torch.randint(0, n_steps, (current_batch_size,)).to(device)
-            eps = torch.randn_like(x).to(device)
+            t = torch.randint(0, n_steps, (current_batch_size,), device=device)
+            eps = torch.randn_like(x)
             x_t = ddpm.sample_forward(x, t, eps)
 
-            context = get_context_device(height_num, current_batch_size, 256, device=device).repeat(1, 32).view(current_batch_size, 1,
-                                                                                                 128, 128)
+            context = (
+                get_context_device(height_num, current_batch_size, 256, device=device)
+                .repeat(1, 32)
+                .view(current_batch_size, 1, 128, 128)
+            )
 
             condition_with_noise = torch.cat(
-                (x_t, phy_radiomap, context, building[:, height_num:height_num + 1] * 2 - 1, terrain * 2 - 1), dim=1)
+                (x_t, phy_radiomap, context, building[:, height_num:height_num + 1] * 2 - 1, terrain * 2 - 1),
+                dim=1,
+            )
             eps_theta = net(condition_with_noise, t)
 
             loss = loss_fn(eps_theta, eps)
@@ -105,51 +149,78 @@ def train(ddpm: DDPM,
             optimizer.zero_grad()
             accelerator.backward(loss)
             optimizer.step()
-            total_loss += loss.item() * current_batch_size
 
-        local_total_loss = torch.tensor(total_loss, device=accelerator.device)
-        total_loss = accelerator.reduce(local_total_loss, reduction="sum").item()
+            total_loss += loss.item() * current_batch_size
+            total_samples += current_batch_size
+
+        scheduler.step()
+
+        stats = torch.tensor([total_loss, float(total_samples)], device=accelerator.device)
+        reduced = accelerator.reduce(stats, reduction="sum")
+        avg_loss = (reduced[0] / reduced[1].clamp_min(1.0)).item()
 
         if accelerator.is_local_main_process:
-            total_loss /= len(dataloader.dataset)
             toc = time.time()
-            print(f'epoch {e + 1} loss: {total_loss} elapsed {(toc - tic):.2f}s')
+            print(f'epoch {e + 1} loss: {avg_loss:.6f} elapsed {(toc - tic):.2f}s')
 
-            if total_loss < best_loss:
-                best_loss = total_loss
+            if avg_loss < best_loss:
+                best_loss = avg_loss
                 best_epoch = e + 1
                 print(f"Saving best model at Epoch {best_epoch} with Loss: {best_loss:.5f}")
-                net.save_model(accelerator,ckpt_path, FT_CONFIG['channel_num'], best_epoch, target_height, sparse_num, best_loss)
+                unwrapped_net = accelerator.unwrap_model(net)
+                unwrapped_net.save_model(
+                    accelerator, ckpt_path, channel_num, best_epoch, target_height, sparse_num, best_loss
+                )
 
     accelerator.end_training()
-    print('Done')
+    if accelerator.is_local_main_process:
+        print('Done')
 
 
 if __name__ == '__main__':
     if FT_CONFIG['point_cloud_height'] != 'mix':
-        assert 0, "FT_CONFIG is not MIX!!!"
+        raise ValueError("FT_CONFIG['point_cloud_height'] must be 'mix'.")
 
+    args = parse_args()
+    seed_everything(args.seed)
     os.makedirs('work_dirs', exist_ok=True)
 
     n_steps = 1000
-
     accelerator = Accelerator()
     device = accelerator.device
 
-    model_path = FT_CONFIG['model_path']
-
-    net = MoG_FT(len(FT_CONFIG['weight_path']), n_steps, UNet_cfg, EXP_UNet_cfg, FT_CONFIG['router_path'], FT_CONFIG['weight_path'])
-
-
+    net = MoG_FT(
+        len(FT_CONFIG['weight_path']),
+        n_steps,
+        UNet_cfg,
+        EXP_UNet_cfg,
+        args.router_path,
+        FT_CONFIG['weight_path'],
+    )
     ddpm = DDPM(device, n_steps)
 
-    train(ddpm,
-          net,
-          FT_CONFIG['dataset_type'],
-          FT_CONFIG['scheduler_cfg'],
-          FT_CONFIG['target_height'],
-          batch_size=FT_CONFIG['batch_size'],
-          n_epochs=FT_CONFIG['n_epochs'],
-          device=device,
-          ckpt_path=model_path,
-          sparse_num=FT_CONFIG['sparse_num'])
+    scheduler_cfg = {
+        'lr': args.lr,
+        'milestones': args.milestones,
+        'gamma': args.gamma,
+    }
+    target_height = args.target_height if args.target_height == 'X' else int(args.target_height)
+
+    train(
+        accelerator,
+        ddpm,
+        net,
+        FT_CONFIG['dataset_type'],
+        scheduler_cfg,
+        target_height,
+        geo_type=args.geo_type,
+        channel_num=args.channel_num,
+        batch_size=args.batch_size,
+        n_epochs=args.epochs,
+        device=device,
+        ckpt_path=args.model_path,
+        sparse_num=args.sparse_num,
+        dataset_path=args.dataset_path,
+        num_workers=args.num_workers,
+        fast=not args.no_fast,
+    )

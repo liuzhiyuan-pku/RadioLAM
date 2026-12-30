@@ -1,10 +1,16 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 from torchvision import models
 
-import os
+
+def _load_state_dict(path: str, map_location="cpu"):
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
+
 
 class PositionalEncoding(nn.Module):
 
@@ -14,10 +20,9 @@ class PositionalEncoding(nn.Module):
         # Assume d_model is an even number for convenience
         assert d_model % 2 == 0
 
-        pe = torch.zeros(max_seq_len, d_model)
         i_seq = torch.linspace(0, max_seq_len - 1, max_seq_len)
         j_seq = torch.linspace(0, d_model - 2, d_model // 2)
-        pos, two_i = torch.meshgrid(i_seq, j_seq)
+        pos, two_i = torch.meshgrid(i_seq, j_seq, indexing='ij')
         pe_2i = torch.sin(pos / 10000**(two_i / d_model))
         pe_2i_1 = torch.cos(pos / 10000**(two_i / d_model))
         pe = torch.stack((pe_2i, pe_2i_1), 2).reshape(max_seq_len, d_model)
@@ -30,18 +35,22 @@ class PositionalEncoding(nn.Module):
         return self.embedding(t)
 
 
-def create_norm(type, shape):
-    if type == 'ln':
+def create_norm(norm_type, shape):
+    if norm_type == 'ln':
         return nn.LayerNorm(shape)
-    elif type == 'gn':
+    elif norm_type == 'gn':
         return nn.GroupNorm(32, shape[0])
+    raise ValueError(f"Unsupported norm_type: {norm_type!r}. Expected 'ln' or 'gn'.")
 
 
-def create_activation(type):
-    if type == 'relu':
+def create_activation(activation_type):
+    if activation_type == 'relu':
         return nn.ReLU()
-    elif type == 'silu':
+    elif activation_type == 'silu':
         return nn.SiLU()
+    raise ValueError(
+        f"Unsupported activation_type: {activation_type!r}. Expected 'relu' or 'silu'."
+    )
 
 
 class ResBlock(nn.Module):
@@ -76,7 +85,7 @@ class ResBlock(nn.Module):
 
         out = self.activation(self.norm2(out))
         out = self.conv2(out)
-        out += self.residual_conv(x)
+        out = out + self.residual_conv(x)
         return out
 
 
@@ -92,7 +101,6 @@ class SelfAttentionBlock(nn.Module):
         self.out = nn.Conv2d(dim, dim, 1)
 
     def forward(self, x):
-
         n, c, h, w = x.shape
 
         norm_x = self.norm(x)
@@ -100,22 +108,23 @@ class SelfAttentionBlock(nn.Module):
         k = self.k(norm_x)
         v = self.v(norm_x)
 
-        # n c h w -> n h*w c
-        q = q.reshape(n, c, h * w)
-        q = q.permute(0, 2, 1)
-        # n c h w -> n c h*w
-        k = k.reshape(n, c, h * w)
+        if hasattr(F, 'scaled_dot_product_attention'):
+            # (n, c, h, w) -> (n, 1, h*w, c)
+            q_sdpa = q.reshape(n, c, h * w).transpose(1, 2).unsqueeze(1)
+            k_sdpa = k.reshape(n, c, h * w).transpose(1, 2).unsqueeze(1)
+            v_sdpa = v.reshape(n, c, h * w).transpose(1, 2).unsqueeze(1)
+            res = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa)
+            res = res.squeeze(1).transpose(1, 2).reshape(n, c, h, w)
+        else:
+            q = q.reshape(n, c, h * w).permute(0, 2, 1)
+            k = k.reshape(n, c, h * w)
+            qk = torch.bmm(q, k) / (c ** 0.5)
+            qk = torch.softmax(qk, -1)
+            qk = qk.permute(0, 2, 1)
+            v = v.reshape(n, c, h * w)
+            res = torch.bmm(v, qk).reshape(n, c, h, w)
 
-        qk = torch.bmm(q, k) / c**0.5
-        qk = torch.softmax(qk, -1)
-        # Now qk: [n, h*w, h*w]
-
-        qk = qk.permute(0, 2, 1)
-        v = v.reshape(n, c, h * w)
-        res = torch.bmm(v, qk)
-        res = res.reshape(n, c, h, w)
         res = self.out(res)
-
         return x + res
 
 
@@ -243,11 +252,9 @@ class UNet(nn.Module):
                 modules = ResAttnBlock((2 * channel, cH, cW), 2 * channel,
                                        channel, time_c, with_attn, norm_type,
                                        activation_type)
-
                 decoder_layer.append(modules)
 
             self.decoders.append(decoder_layer)
-
             prev_channel = channel
 
         self.conv_in = nn.Conv2d(in_channels, channels[0], 3, 1, 1)
@@ -274,11 +281,12 @@ class UNet(nn.Module):
                                             encoder_outs[::-1]):
             x = up(x)
 
-            # If input H/W is not even
-            pad_x = encoder_out[0].shape[2] - x.shape[2]
-            pad_y = encoder_out[0].shape[3] - x.shape[3]
-            x = F.pad(x, (pad_x // 2, pad_x - pad_x // 2, pad_y // 2,
-                          pad_y - pad_y // 2))
+            # Pad if input H/W is not even (F.pad order: left, right, top, bottom)
+            pad_h = encoder_out[0].shape[2] - x.shape[2]
+            pad_w = encoder_out[0].shape[3] - x.shape[3]
+            if pad_h != 0 or pad_w != 0:
+                x = F.pad(x, (pad_w // 2, pad_w - pad_w // 2,
+                              pad_h // 2, pad_h - pad_h // 2))
 
             for index in range(self.NUM_RES_BLOCK):
                 c_encoder_out = encoder_out[index]
@@ -287,17 +295,20 @@ class UNet(nn.Module):
         x = self.conv_out(self.activation(x))
         return x
 
+
 class Router(nn.Module):
     def __init__(self, gen_num):
         super().__init__()
-        self.net = models.resnet34(pretrained=False)
+        try:
+            self.net = models.resnet34(weights=None)
+        except TypeError:
+            self.net = models.resnet34(pretrained=False)
         self.net.fc = nn.Linear(512, gen_num)
         self.fn = nn.Softmax(dim=1)
 
     def forward(self, c):
         x = self.net(c)
         x = self.fn(x)
-
         return x
 
 
@@ -308,91 +319,163 @@ class MoG_FT(nn.Module):
         self.RGen_path_list = None
 
         self.Router = Router(gen_num)
-        self.Router.load_state_dict(torch.load(router_path))
+        if router_path:
+            self.Router.load_state_dict(_load_state_dict(router_path, map_location='cpu'))
 
         self.GEN_list = []
         self.Tag_list = []
         for tag, path in weight_path[1:]:
             self.Tag_list.append(tag)
-            RGen = UNet(n_steps, router_cfg['img_shape'], router_cfg['channels'], router_cfg['pe_dim'],
-               router_cfg.get('with_attn', False), router_cfg.get('norm_type', 'ln'))
-            RGen.load_state_dict(torch.load(path))
+            RGen = UNet(
+                n_steps,
+                router_cfg['img_shape'],
+                router_cfg['channels'],
+                router_cfg['pe_dim'],
+                router_cfg.get('with_attn', False),
+                router_cfg.get('norm_type', 'ln'),
+            )
+            if path:
+                RGen.load_state_dict(_load_state_dict(path, map_location='cpu'))
             setattr(self, 'RGen_' + tag.replace('.', '_'), RGen)
             self.GEN_list.append(RGen)
 
-        SGen = UNet(n_steps, shared_cfg['img_shape'], shared_cfg['channels'], shared_cfg['pe_dim'],
-                    shared_cfg.get('with_attn', False), shared_cfg.get('norm_type', 'ln'))
-        SGen.load_state_dict(torch.load(weight_path[0][1]))
+        SGen = UNet(
+            n_steps,
+            shared_cfg['img_shape'],
+            shared_cfg['channels'],
+            shared_cfg['pe_dim'],
+            shared_cfg.get('with_attn', False),
+            shared_cfg.get('norm_type', 'ln'),
+        )
+        if weight_path[0][1]:
+            SGen.load_state_dict(_load_state_dict(weight_path[0][1], map_location='cpu'))
         self.SGen = SGen
 
         self.GEN_list.append(SGen)
         self.Tag_list.append(weight_path[0][0])
 
-    def save_model(self,accelerator,ckpt_path, ch, best_epoch, target_height, sparse_num, best_loss):
+    def save_model(self, accelerator, ckpt_path, ch, best_epoch, target_height, sparse_num, best_loss):
+        if ckpt_path:
+            os.makedirs(ckpt_path, exist_ok=True)
         for tag, net in zip(self.Tag_list, self.GEN_list):
             unwrapped_model = accelerator.unwrap_model(net)
-            torch.save(unwrapped_model.state_dict(), os.path.join(ckpt_path,
-                                                                  f"FT_{tag}_{ch}E{best_epoch}H{target_height}S{sparse_num}L{best_loss:.5f}.pth"))
+            torch.save(
+                unwrapped_model.state_dict(),
+                os.path.join(
+                    ckpt_path,
+                    f"FT_{tag}_{ch}E{best_epoch}H{target_height}S{sparse_num}L{best_loss:.5f}.pth",
+                ),
+            )
 
-        unwrapped_model = accelerator.unwrap_model(self.Router)
-        torch.save(unwrapped_model.state_dict(), os.path.join(ckpt_path,
-                                                                  f"FT_Router_{ch}E{best_epoch}H{target_height}S{sparse_num}L{best_loss:.5f}.pth"))
-
+        unwrapped_router = accelerator.unwrap_model(self.Router)
+        torch.save(
+            unwrapped_router.state_dict(),
+            os.path.join(
+                ckpt_path,
+                f"FT_Router_{ch}E{best_epoch}H{target_height}S{sparse_num}L{best_loss:.5f}.pth",
+            ),
+        )
 
     def forward(self, x, t):
-
         w = self.Router(x[:, 2:])
-        w0 = w[:,-1].unsqueeze(1)
-        wi = w[:,:-1]
-        w_cfg = (wi / (w0 + wi)).view(-1, self.gen_num-1, 1, 1)
+        w0 = w[:, -1].unsqueeze(1)
+        wi = w[:, :-1]
+        w_cfg = (wi / (w0 + wi + 1e-8)).view(-1, self.gen_num - 1, 1, 1)
 
         eps0 = self.GEN_list[-1](x, t)
 
         eps_list = []
         for gen in self.GEN_list[:-1]:
             eps_list.append(gen(x, t) - eps0)
-        eps = eps0 + torch.mean(torch.cat(eps_list,dim=1)*w_cfg, dim=1, keepdim=True)
+        eps = eps0 + torch.mean(torch.cat(eps_list, dim=1) * w_cfg, dim=1, keepdim=True)
 
         return eps
 
 
-
 class MoG_infer(nn.Module):
-    def __init__(self, gen_num, n_steps, shared_cfg, router_cfg):
+    def __init__(self, gen_num, n_steps, shared_cfg, router_cfg, preload_experts=False):
         super().__init__()
         self.gen_num = gen_num
         self.R_index = -1
         self.RGen_path_list = None
-        self.sigma = 0
+        self.sigma = 0.0
+        self.preload_experts = preload_experts
+        self._expert_sd_cache = {}
+        self._router_cfg = router_cfg
+        self._n_steps = n_steps
 
         self.Router = Router(gen_num)
 
-        self.SGen = UNet(n_steps, shared_cfg['img_shape'], shared_cfg['channels'], shared_cfg['pe_dim'],
-               shared_cfg.get('with_attn', False), shared_cfg.get('norm_type', 'ln'))
+        self.SGen = UNet(
+            n_steps,
+            shared_cfg['img_shape'],
+            shared_cfg['channels'],
+            shared_cfg['pe_dim'],
+            shared_cfg.get('with_attn', False),
+            shared_cfg.get('norm_type', 'ln'),
+        )
 
-        self.RGen = UNet(n_steps, router_cfg['img_shape'], router_cfg['channels'], router_cfg['pe_dim'],
-               router_cfg.get('with_attn', False), router_cfg.get('norm_type', 'ln'))
-
+        if preload_experts:
+            self.RGen = None
+            self.RGens = nn.ModuleList([
+                UNet(
+                    n_steps,
+                    router_cfg['img_shape'],
+                    router_cfg['channels'],
+                    router_cfg['pe_dim'],
+                    router_cfg.get('with_attn', False),
+                    router_cfg.get('norm_type', 'ln'),
+                )
+                for _ in range(gen_num - 1)
+            ])
+        else:
+            self.RGen = UNet(
+                n_steps,
+                router_cfg['img_shape'],
+                router_cfg['channels'],
+                router_cfg['pe_dim'],
+                router_cfg.get('with_attn', False),
+                router_cfg.get('norm_type', 'ln'),
+            )
+            self.RGens = None
 
     def load(self, Router_path, SGen_path, RGen_path_list):
-        self.Router.load_state_dict(torch.load(Router_path))
-        self.SGen.load_state_dict(torch.load(SGen_path))
-        self.RGen_path_list = RGen_path_list
+        self.Router.load_state_dict(_load_state_dict(Router_path, map_location='cpu'))
+        self.SGen.load_state_dict(_load_state_dict(SGen_path, map_location='cpu'))
+        self.RGen_path_list = list(RGen_path_list)
+        self.R_index = -1
+        self._expert_sd_cache.clear()
+        if self.preload_experts and self.RGens is not None:
+            for net, path in zip(self.RGens, self.RGen_path_list):
+                net.load_state_dict(_load_state_dict(path, map_location='cpu'))
+
+    def _get_expert(self, idx: int, device):
+        if self.preload_experts and self.RGens is not None:
+            return self.RGens[idx]
+
+        if self.R_index != idx:
+            if idx not in self._expert_sd_cache:
+                self._expert_sd_cache[idx] = _load_state_dict(
+                    self.RGen_path_list[idx], map_location='cpu'
+                )
+            self.RGen.load_state_dict(self._expert_sd_cache[idx])
+            self.RGen.to(device)
+            self.R_index = idx
+        return self.RGen
 
     def forward(self, x, t):
-
+        batch_size = x.shape[0]
         w = self.Router(x[:1, 2:]).view(-1)
-        i = torch.argmax(w[:-1])
+        i = int(torch.argmax(w[:-1]).item())
         wi = w[i]
-        w_cfg = wi / (w[-1] + wi) + (torch.randn((64,1,1,1)) * self.sigma).to(w.device)
+        w_cfg = wi / (w[-1] + wi + 1e-8)
+        if self.sigma > 0:
+            w_cfg = w_cfg + torch.randn((batch_size, 1, 1, 1), device=x.device, dtype=x.dtype) * self.sigma
 
-        if self.R_index != i:
-            self.RGen.load_state_dict(torch.load(self.RGen_path_list[i]))
-            self.R_index = i
+        expert = self._get_expert(i, x.device)
 
-        eps = self.SGen(x, t)
-        eps0 = self.RGen(x, t)
+        eps0 = self.SGen(x, t)
+        eps_expert = expert(x, t)
 
-        eps = eps0 + w_cfg * (eps - eps0)
-
+        eps = eps0 + w_cfg * (eps_expert - eps0)
         return eps

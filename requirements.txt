@@ -1,8 +1,17 @@
-accelerate==1.6.0
-lion_pytorch==0.2.3
-opencv_python==4.11.0.86
-pytorch_msssim==1.0.0
-torch==2.1.2+cu118
-torchvision==0.16.2+cu118
-tqdm==4.64.1
-ypstruct==0.0.2
+# Install PyTorch matching your CUDA version first, e.g.:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+torch>=2.1.0
+torchvision>=0.16.0
+accelerate>=1.0.0
+lion-pytorch>=0.2.3
+numpy>=1.24.0
+scipy>=1.10.0
+scikit-learn>=1.3.0
+opencv-python>=4.8.0
+pytorch-msssim>=1.0.0
+tqdm>=4.64.0
+PyYAML>=6.0
+# Optional: needed if using DeepSpeed ZeRO-2 in acc_config/train.yaml
+# deepspeed>=0.14.0
+# Optional: needed only for alternative DiT/MMDiT backbones in model/
+# einops>=0.7.0

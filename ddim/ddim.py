@@ -1,9 +1,8 @@
+import numpy as np
 import torch
 from tqdm import tqdm
 
 from ddim.ddpm import DDPM
-
-import numpy as np
 
 
 class DDIM(DDPM):
@@ -17,84 +16,61 @@ class DDIM(DDPM):
 
     def sample_backward(self,
                         img_or_shape,
-                        net, condition_without_noise,
+                        net,
+                        condition_without_noise,
                         device,
                         simple_var=False,
                         ddim_step=10,
                         eta=0,
-                        save_video_path = "",
+                        save_video_path="",
                         print_tqdm=True):
 
-        ts = torch.linspace(self.n_steps, 0,
-                            (ddim_step + 1)).to(device).to(torch.long)
+        ts = torch.linspace(self.n_steps, 0, ddim_step + 1, device=device).to(torch.long)
         if isinstance(img_or_shape, torch.Tensor):
-            x = img_or_shape
+            x = img_or_shape.to(device)
         else:
-            x = torch.randn(img_or_shape).to(device)
-            
+            x = torch.randn(img_or_shape, device=device)
+
         batch_size = x.shape[0]
-        net = net.to(device)
+        video = [x.detach().cpu()] if save_video_path != "" else None
 
-        if save_video_path != "":
-            video = [x]
+        step_iter = tqdm(
+            range(1, ddim_step + 1),
+            desc=f'DDIM sampling with eta {eta} simple_var {simple_var}',
+            disable=not print_tqdm,
+        )
+        for i in step_iter:
+            cur_t = int(ts[i - 1].item()) - 1
+            prev_t = int(ts[i].item()) - 1
 
-        if print_tqdm:
-            for i in tqdm(range(1, ddim_step + 1),
-                        f'DDIM sampling with eta {eta} simple_var {simple_var}'):
-                cur_t = ts[i - 1] - 1
-                prev_t = ts[i] - 1
+            ab_cur = self.alpha_bars[cur_t]
+            ab_prev = self.alpha_bars[prev_t] if prev_t >= 0 else torch.tensor(1.0, device=device)
 
-                ab_cur = self.alpha_bars[cur_t]
-                ab_prev = self.alpha_bars[prev_t] if prev_t >= 0 else 1
+            t_tensor = torch.full((batch_size,), cur_t, dtype=torch.long, device=device)
 
-                t_tensor = torch.tensor([cur_t] * batch_size,
-                                        dtype=torch.long).to(device)
-                
-                condition_with_noise = torch.cat((x, condition_without_noise),dim=1)
-                eps = net(condition_with_noise, t_tensor)
-                var = eta * (1 - ab_prev) / (1 - ab_cur) * (1 - ab_cur / ab_prev)
-                noise = torch.randn_like(x)
+            condition_with_noise = torch.cat((x, condition_without_noise), dim=1)
+            eps = net(condition_with_noise, t_tensor)
 
-                first_term = (ab_prev / ab_cur)**0.5 * x
-                second_term = ((1 - ab_prev - var)**0.5 -
-                            (ab_prev * (1 - ab_cur) / ab_cur)**0.5) * eps
-                if simple_var:
-                    third_term = (1 - ab_cur / ab_prev)**0.5 * noise
-                else:
-                    third_term = var**0.5 * noise
+            var = eta * (1.0 - ab_prev) / (1.0 - ab_cur) * (1.0 - ab_cur / ab_prev)
+            first_term = torch.sqrt(ab_prev / ab_cur) * x
+            second_term = (
+                torch.sqrt(torch.clamp(1.0 - ab_prev - var, min=0.0))
+                - torch.sqrt(ab_prev * (1.0 - ab_cur) / ab_cur)
+            ) * eps
+
+            if simple_var:
+                third_term = torch.sqrt(torch.clamp(1.0 - ab_cur / ab_prev, min=0.0)) * torch.randn_like(x)
                 x = first_term + second_term + third_term
-                
-                if save_video_path != "":
-                    video.append(x)
-        else:
-            for i in range(1, ddim_step + 1):
-                cur_t = ts[i - 1] - 1
-                prev_t = ts[i] - 1
-
-                ab_cur = self.alpha_bars[cur_t]
-                ab_prev = self.alpha_bars[prev_t] if prev_t >= 0 else 1
-
-                t_tensor = torch.tensor([cur_t] * batch_size,
-                                        dtype=torch.long).to(device).unsqueeze(1)
-                
-                condition_with_noise = torch.cat((x, condition_without_noise),dim=1)
-                eps = net(condition_with_noise, t_tensor)
-                var = eta * (1 - ab_prev) / (1 - ab_cur) * (1 - ab_cur / ab_prev)
-                noise = torch.randn_like(x)
-
-                first_term = (ab_prev / ab_cur)**0.5 * x
-                second_term = ((1 - ab_prev - var)**0.5 -
-                            (ab_prev * (1 - ab_cur) / ab_cur)**0.5) * eps
-                if simple_var:
-                    third_term = (1 - ab_cur / ab_prev)**0.5 * noise
-                else:
-                    third_term = var**0.5 * noise
+            elif eta > 0:
+                third_term = torch.sqrt(torch.clamp(var, min=0.0)) * torch.randn_like(x)
                 x = first_term + second_term + third_term
-                
-                if save_video_path != "":
-                    video.append(x)
+            else:
+                x = first_term + second_term
 
-        if save_video_path != "":
-            np.save(save_video_path,torch.stack(video).cpu())
+            if video is not None:
+                video.append(x.detach().cpu())
+
+        if video is not None:
+            np.save(save_video_path, torch.stack(video).numpy())
 
         return x
