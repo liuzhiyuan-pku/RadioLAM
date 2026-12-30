@@ -324,13 +324,25 @@ def get_dataloader(type,
             f"Available types: {sorted(all_indices.keys()) + list(geographic_groups.keys())}"
         )
 
+    # Group by scene ID (T*C*D*_n*) so all frequencies of a scene stay in the same split
     for sub_geo in selected_types:
         idx_list = all_indices[sub_geo]
-        type_data_size = len(idx_list)
+        scene_groups = {}
+        for idx in idx_list:
+            fname = os.path.basename(radio_maps[idx].replace('\\', '/'))
+            match = re.match(r"(T\d+C\d+D\d+_n\d+)", fname)
+            scene_id = match.group(1) if match else fname
+            scene_groups.setdefault(scene_id, []).append(idx)
+
+        scenes = list(scene_groups.values())
+        type_data_size = len(scenes)
         split_offset = int(type_data_size * (train_percent - 0.5))
-        train_indices += idx_list[::2]
-        train_indices += idx_list[1::2][:split_offset]
-        test_indices += idx_list[1::2][split_offset:]
+        for group in scenes[::2]:
+            train_indices.extend(group)
+        for group in scenes[1::2][:split_offset]:
+            train_indices.extend(group)
+        for group in scenes[1::2][split_offset:]:
+            test_indices.extend(group)
 
     if type == 'SpectrumNet':
         dataset = SpectrumNetDataset(
